@@ -8,4 +8,11 @@ __pycache__/
 *.key
 # Mock runs are plumbing checks, reproducible with `python -m eval.run_eval --mock`.
 eval/results/mock*
+# Subset runs made while iterating.
+eval/results/scratch*
 !eval/results/.gitkeep
+# Kept on disk, not part of the submission: private design notes and the assessment's own documents.
+prompt.md
+01_Assessment_Brief.md
+02_Submission_Checklist.md
+03_AI_Usage_Template.md

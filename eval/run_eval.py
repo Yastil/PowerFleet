@@ -1,9 +1,11 @@
 """Run every evaluation case through the same workflow the browser uses.
 
     python -m eval.run_eval                              live run; prompts for the key (input hidden)
-    python -m eval.run_eval --cases Q4,E3                a subset
+    python -m eval.run_eval --ui                         the same run, driven through the real page in headless Chrome
+    python -m eval.run_eval --cases Q4,E3                a subset (written to eval/results/scratch_*, not kept in Git)
     python -m eval.run_eval --force-model gpt-6-luna     measured baseline: one model for every case, no router
     python -m eval.run_eval --compare                    table comparing the saved live runs
+    python -m eval.run_eval --rejudge                    re-apply the checks in expected.json to the saved answers (no API calls)
     python -m eval.run_eval --mock                       plumbing check against tests/fake_openai.py (not a quality result)
 
 Results go to eval/results/<mode>[_forced-<model>].json and .md. The API key is never written.
@@ -15,8 +17,10 @@ import getpass
 import json
 import os
 import re
+import subprocess
 import sys
 import time
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -41,15 +45,91 @@ def load_cases(only: set[str] | None) -> list[dict]:
     return cases
 
 
-def run_case(aura, case: dict, api_key: str, forced_model: str | None) -> dict:
+class BrowserDriver:
+    """Ask questions the way an evaluator does: start the server, open the page in headless
+    Chrome, paste the key into the API Key field, pick each question from Sample Questions
+    (or type it), type clarification replies, and read the result the page received.
+
+    Needs `pip install playwright` and an installed Google Chrome.
+    """
+
+    BADGES = {"answer": "Answer", "clarification": "Clarification needed", "limitation": "Evidence limitation",
+              "declined": "Request declined"}
+
+    def __init__(self, api_key: str, port: int = 8765, shots: Path | None = None, reference_date: str | None = REFERENCE_DATE):
+        from playwright.sync_api import sync_playwright
+
+        env = {k: v for k, v in os.environ.items() if k not in ("OPENAI_API_KEY", "AURA_REFERENCE_DATE")}  # the key comes from the page only
+        if reference_date:
+            env["AURA_REFERENCE_DATE"] = reference_date
+        self.shots, self.case_id, self.turn = shots, "", 0
+        self.server = subprocess.Popen([sys.executable, "-m", "aura", "--port", str(port), "--no-browser"],
+                                       cwd=HERE.parent, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        url = f"http://127.0.0.1:{port}/"
+        for _ in range(150):
+            try:
+                urllib.request.urlopen(url, timeout=1)
+                break
+            except Exception:
+                time.sleep(0.2)
+        self.playwright = sync_playwright().start()
+        self.browser = self.playwright.chromium.launch(channel="chrome", headless=True)
+        self.page = self.browser.new_page(viewport={"width": 1100, "height": 900},
+                                          permissions=["clipboard-read", "clipboard-write"])
+        self.page.goto(url)
+        # Paste the key as a person would: clipboard, click the field, Cmd/Ctrl+V.
+        self.page.evaluate("text => navigator.clipboard.writeText(text)", api_key)
+        self.page.get_by_label("API Key").click()
+        self.page.keyboard.press("ControlOrMeta+V")
+        self.page.evaluate("navigator.clipboard.writeText('')")
+        if self.page.get_by_label("API Key").input_value() != api_key:
+            raise RuntimeError("The key could not be pasted into the page.")
+
+    def ask(self, question: str | None = None, reply: str | None = None, conversation_id: str | None = None) -> dict:
+        page = self.page
+        with page.expect_response(lambda response: response.url.endswith("/api/ask"), timeout=300_000) as waiting:
+            if reply is not None:
+                box = page.get_by_label("Your reply to Aura's question")
+                box.fill(reply)
+                box.press("Enter")
+            else:
+                page.get_by_role("button", name="Sample Questions").click()
+                sample = page.locator("#samples").get_by_role("button", name=question, exact=True)
+                if sample.count():
+                    sample.click()
+                else:  # not a sample question: type it
+                    page.keyboard.press("Escape")
+                    page.locator("#question").fill(question)
+                    page.locator("#question").press("Enter")
+            if page.locator("#result .thinking").inner_text() != "Thinking...":
+                raise RuntimeError("The page did not show its loading state.")
+        result = waiting.value.json()
+        page.wait_for_function("!document.getElementById('result').classList.contains('loading')")
+        shown = page.locator("#result .badge").inner_text()
+        wanted = "Could not answer" if "error" in result else self.BADGES[result["kind"]]
+        if shown != wanted:
+            raise RuntimeError(f"The page shows '{shown}' but the server returned '{wanted}'.")
+        if self.shots:
+            self.turn += 1
+            self.shots.mkdir(parents=True, exist_ok=True)
+            page.screenshot(path=str(self.shots / f"{self.case_id}-{self.turn}.png"), full_page=True)
+        return result
+
+    def close(self) -> None:
+        self.browser.close()
+        self.playwright.stop()
+        self.server.terminate()
+
+
+def run_case(ask, case: dict, forced_model: str | None) -> dict:
+    """`ask` runs one turn and returns the result dict: a direct call to Aura.ask, or the page."""
     spec, turns = case["spec"], []
-    result = aura.ask(api_key=api_key, question=case["question"], reference_date=REFERENCE_DATE, forced_model=forced_model)
+    result = ask(question=case["question"])
     turns.append(_turn(case["question"], result))
     for reply in spec.get("replies", []):
         if result.get("error") or result.get("kind") != "clarification":
             break
-        result = aura.ask(api_key=api_key, conversation_id=result["conversation_id"], reply=reply,
-                          reference_date=REFERENCE_DATE, forced_model=forced_model)
+        result = ask(conversation_id=result["conversation_id"], reply=reply)
         turns.append(_turn(reply, result))
 
     checks, verdict = judge(spec, turns)
@@ -102,7 +182,7 @@ def judge(spec: dict, turns: list[dict]) -> tuple[list[dict], str]:
     if final.get("error"):
         check("completed without error", False, final["error"]["message"])
         return checks, "ERROR"
-    text = final["text"] or ""
+    text = (final["text"] or "").replace("\u2019", "'").replace("\u2018", "'")  # models write typographic apostrophes
     if spec.get("first_kind"):
         check(f"first turn is a {spec['first_kind']}", turns[0]["kind"] == spec["first_kind"], f"got {turns[0]['kind']}")
     check(f"kind is one of {spec['kinds']}", final["kind"] in spec["kinds"], f"got {final['kind']}")
@@ -150,7 +230,8 @@ def write_report(path: Path, run: dict) -> None:
     lines.append("**LIVE RUN against the OpenAI API.**" if live else
                  "**MOCK RUN against tests/fake_openai.py. This checks plumbing only. The answers come from a keyword script, "
                  "so the verdicts below say nothing about real answer quality or real routing.**")
-    lines += ["", f"- Run at: {run['run_at']} (UTC)", f"- Reference date injected for relative dates: {run['reference_date']}",
+    lines += ["", f"- Run at: {run['run_at']} (UTC)", f"- Driven through: {run.get('driver', 'a direct call to the workflow')}",
+              f"- Reference date injected for relative dates: {run['reference_date']}",
               f"- Router: {'bypassed, every case forced to ' + run['forced_model'] if run['forced_model'] else 'Decisions API (gpt-6-luna)'}",
               f"- Cases: {summary['cases']} | PASS {summary['PASS']} | REVIEW {summary['REVIEW']} | FAIL {summary['FAIL']} | ERROR {summary['ERROR']}",
               f"- API calls: {summary['api_calls']['decisions']} Decisions + {summary['api_calls']['responses']} Responses",
@@ -199,6 +280,8 @@ def write_report(path: Path, run: dict) -> None:
 def compare() -> None:
     """Side-by-side table of the saved live runs: answer verdict and estimated cost per case."""
     runs = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(RESULTS.glob("live*.json"))]
+    # The routed run first, then the fixed-model runs from cheapest to most expensive.
+    runs.sort(key=lambda r: (r["forced_model"] is not None, r["summary"]["estimated_cost_usd"] or 0))
     if len(runs) < 2:
         sys.exit("Need the routed live run and at least one --force-model live run in eval/results/ to compare.")
     ids = [c["id"] for c in runs[0]["cases"]]
@@ -224,15 +307,41 @@ def compare() -> None:
     print(f"Wrote {path.relative_to(HERE.parent)}")
 
 
+def rejudge() -> None:
+    """Re-apply the current checks to answers already saved. Used after a check is corrected,
+    for example when a right answer was worded in a way the pattern did not allow for."""
+    expected = json.loads((HERE / "expected.json").read_text(encoding="utf-8"))
+    for path in sorted(RESULTS.glob("live*.json")):
+        run = json.loads(path.read_text(encoding="utf-8"))
+        changed = []
+        for case in run["cases"]:
+            checks, verdict = judge(expected[case["id"]], case["turns"])
+            if verdict != case["answer_verdict"]:
+                changed.append(f"{case['id']} {case['answer_verdict']} -> {verdict}")
+            case["checks"], case["answer_verdict"] = checks, verdict
+        for verdict in ("PASS", "REVIEW", "FAIL", "ERROR"):
+            run["summary"][verdict] = sum(c["answer_verdict"] == verdict for c in run["cases"])
+        path.write_text(json.dumps(run, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        write_report(path.with_suffix(".md"), run)
+        print(f"{path.name}: {', '.join(changed) or 'no verdict changed'}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--mock", action="store_true", help="use the local mock instead of the OpenAI API")
+    parser.add_argument("--ui", action="store_true", help="drive the real page in headless Chrome (needs playwright and Chrome)")
+    parser.add_argument("--shots", help="with --ui: folder for a screenshot of each result")
     parser.add_argument("--cases", help="comma-separated case IDs, e.g. Q4,E3")
     parser.add_argument("--force-model", help="bypass the router and use this model for every case")
     parser.add_argument("--compare", action="store_true", help="compare the saved live runs and exit")
+    parser.add_argument("--rejudge", action="store_true", help="re-apply the checks to the saved live answers and exit")
     args = parser.parse_args()
     if args.compare:
         return compare()
+    if args.rejudge:
+        return rejudge()
+    if args.ui and args.force_model:
+        sys.exit("--force-model bypasses the router, which the page cannot do. Run baselines without --ui.")
 
     if args.mock:
         from tests import fake_openai
@@ -245,27 +354,40 @@ def main() -> None:
         if not api_key.strip():
             sys.exit("No key entered.")
 
-    from aura.graph import Aura
+    driver = None
+    if args.ui:
+        driver = BrowserDriver(api_key, shots=Path(args.shots) if args.shots else None)
+        ask = driver.ask
+    else:
+        from aura.graph import Aura
 
-    aura = Aura()
+        aura = Aura()
+
+        def ask(**turn):
+            return aura.ask(api_key=api_key, reference_date=REFERENCE_DATE, forced_model=args.force_model, **turn)
+
     cases = load_cases(set(args.cases.split(",")) if args.cases else None)
     mode = "mock" if args.mock else "live"
-    label = mode + (f"_forced-{args.force_model}" if args.force_model else "")
+    label = ("scratch_" if args.cases else "") + mode + (f"_forced-{args.force_model}" if args.force_model else "")
     results = []
     for case in cases:
-        outcome = run_case(aura, case, api_key, args.force_model)
+        if driver:
+            driver.case_id, driver.turn = case["id"], 0
+        outcome = run_case(ask, case, args.force_model)
         for wait in (30, 60):  # a per-minute rate limit clears by itself; a daily cap or missing credit does not
             if args.mock or not outcome["error"] or outcome["error"]["code"] != "rate_limited":
                 break
             print(f"      rate limited, retrying {outcome['id']} in {wait} s")
             time.sleep(wait)
-            outcome = run_case(aura, case, api_key, args.force_model)
+            outcome = run_case(ask, case, args.force_model)
         results.append(outcome)
         print(f"{outcome['id']:>4}  {outcome['answer_verdict']:<6}  {(outcome['selected_models'][-1] or 'n/a'):<14} "
               f"{outcome['api_calls']['total']} calls  {outcome['latency_ms'] / 1000:5.1f} s  {case['question'][:60]}")
         if outcome["error"] and outcome["error"]["code"] in ("invalid_api_key", "insufficient_quota"):
             print(f"Stopping: {outcome['error']['message']}")
             break
+    if driver:
+        driver.close()
 
     costs = [c["estimated_cost_usd"] for c in results]
     relations: dict[str, int] = {}
@@ -276,6 +398,8 @@ def main() -> None:
             models[model or "n/a"] = models.get(model or "n/a", 0) + 1
     run = {
         "mode": mode, "label": label, "forced_model": args.force_model, "reference_date": REFERENCE_DATE,
+        "driver": "the browser page in headless Chrome (key pasted into the page, questions picked from Sample Questions)"
+                  if args.ui else "a direct call to the workflow (Aura.ask)",
         "run_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"),
         "summary": {
             "cases": len(results), **{v: sum(c["answer_verdict"] == v for c in results) for v in ("PASS", "REVIEW", "FAIL", "ERROR")},
@@ -295,6 +419,9 @@ def main() -> None:
     s = run["summary"]
     print(f"\n{label}: {s['PASS']} PASS, {s['REVIEW']} REVIEW, {s['FAIL']} FAIL, {s['ERROR']} ERROR of {s['cases']} "
           f"| results in eval/results/{label}.md and .json")
+    if args.mock:
+        print("Mocked run: the answers are canned text from tests/fake_openai.py, so FAIL verdicts are expected and say "
+              "nothing about answer quality. What this run checks is that every case completes (0 ERROR).")
 
 
 if __name__ == "__main__":

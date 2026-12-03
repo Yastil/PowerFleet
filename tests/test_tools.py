@@ -45,6 +45,13 @@ def test_direct_rendering_keeps_the_three_cases_apart(aura):
     assert "A101" in recorded_zero and "5 of 5 registered assets" in recorded_zero
     assert "No asset in the West region has a recorded trip count of 0" in empty and "2 of 2" in empty
     assert "cannot be determined" in outside and "outside daily_asset_metrics coverage" in outside
+    ranking = run(aura, "top_idle_assets", date="2026-03-11", limit=3, region=None)
+    assert can_render_directly([ranking], "Which 3 assets had the highest idle time on 2026-03-11?")
+    assert not can_render_directly([ranking, ranking], "Top 3 idle assets on two dates")          # several operations
+    assert not can_render_directly([ranking], "Why is idle time so high on 2026-03-11?")          # asks for a reason
+    assert not can_render_directly([ranking], "How many assets idled on 2026-03-11?")             # asks for a count
+    assert not can_render_directly([ranking], "A110 idle time", aura.toolbox.names_asset("What was A-110's idle time?"))
+    assert not aura.toolbox.names_asset("E104 on a PX-200 on 2026-03-11")
     assert can_render_directly([run(aura, "top_idle_assets", date="2026-03-11", limit=3, region=None)])
     assert not can_render_directly([run(aura, "top_idle_assets", date="bad", limit=3, region=None)])
     assert not can_render_directly([run(aura, "asset_battery_alerts", asset_id="A104", start_date="2026-03-10", end_date="2026-03-12")])
@@ -112,7 +119,7 @@ def test_tool_schemas_are_strict_with_nullable_optionals(aura):
         assert spec["strict"] is True and parameters["additionalProperties"] is False
         assert parameters["required"] == list(parameters["properties"])
     region = specs["top_idle_assets"]["parameters"]["properties"]["region"]
-    assert region["type"] == ["string", "null"] and region["enum"] == ["East", "North", "South", "West"]
+    assert region["type"] == ["string", "null"] and region["enum"] == ["East", "North", "South", "West", None]
     assert list(specs["top_idle_assets"]["parameters"]["properties"]) == ["date", "limit", "region"]
     assert specs["refrigerated_temperature"]["parameters"]["properties"]["asset_id"]["type"] == ["string", "null"]
 
@@ -132,3 +139,13 @@ def test_a_named_asset_is_not_excluded_by_a_region(aura):
     result = run(aura, "refrigerated_temperature", region="East", date="2026-03-11", asset_id="A-108")
     assert result["filters"]["region"] is None and result["distinct_alert_count"] == 2
     assert [alert["reading_c"] for alert in result["rows"][0]["alerts"]] == [10.2, 9.8]
+
+
+def test_related_sections_cover_codes_and_alert_types_found_in_results(aura):
+    result = run(aura, "maintenance_follow_up", start_date="2026-03-10", end_date="2026-03-12", region=None)
+    found = aura.toolbox.related_sections([result], seen=set())
+    headings = {(s["source"], s["heading"]) for s in found}
+    assert ("error_codes_current.md", "Codes") in headings and ("battery_alerts.md", "Low Battery Threshold") in headings
+    assert all(s["status"] == "current" for s in found) and len(found) <= 4
+    again = aura.toolbox.related_sections([result], seen=headings)
+    assert not headings & {(s["source"], s["heading"]) for s in again}          # never repeats what was supplied

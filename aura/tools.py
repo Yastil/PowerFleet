@@ -17,6 +17,7 @@ from .docs_index import DocsIndex
 
 MAX_LIMIT = 50
 MAX_RANGE_DAYS = 92
+MAX_RELATED = 4  # documentation sections added for codes and alert types found in results
 LIST_TOOLS = {"top_idle_assets", "zero_trip_assets"}  # results a user can read as-is
 
 
@@ -66,11 +67,34 @@ class Toolbox:
         except (ToolInputError, json.JSONDecodeError) as error:
             return {"tool": name, "error": str(error)}
 
+    def names_asset(self, text: str) -> bool:
+        """True when the text mentions an asset from the registry, in current or legacy form."""
+        return any(self.db.canonical_asset_id(token) for token in re.findall(r"[A-Za-z]+-?\d+", text))
+
+    def related_sections(self, results: list[dict], seen: set[tuple[str, str]]) -> list[dict]:
+        """Documentation for the error codes and alert types that turned up in operation results.
+
+        The model has one round of operations, so it cannot look up a code it only learns about
+        from the rows. Aura does that search for it: current documents only, skipping sections
+        already supplied. Seen live: "What is wrong with A102?" returned E104 events and the
+        answer said the evidence did not explain what E104 means.
+        """
+        dump = json.dumps([r for r in results if "error" not in r and r.get("tool") != "search_docs"])
+        codes = list(dict.fromkeys(re.findall(r"\bE\d{3}\b", dump)))
+        types = [t for t in dict.fromkeys(re.findall(r"\b(battery_low|temperature_high)\b", dump))]
+        queries = (["error codes " + " ".join(codes)] if codes else []) + [t.replace("_", " ") for t in types]
+        found: list[dict] = []
+        for query in queries:
+            skip = seen | {(s["source"], s["heading"]) for s in found}
+            found += [hit for hit in self.docs.search(query, exclude=skip) if hit["status"] == "current"][:2]
+        return found[:MAX_RELATED]
+
     def _unrequested_region(self, args: dict, user_text: str | None) -> str | None:
         """Return the region the model supplied if the user never mentioned it.
 
-        Observed live: a small model fills the optional region with a registry value ("North")
-        instead of null, which silently narrows a ranking. The user's words decide the filter.
+        Seen live: an unrequested region ("North") silently narrowed a ranking. The cause then was
+        the schema, now fixed, but the rule stays as a second line of defence: the user's words
+        decide the filter, not the model.
         """
         value = args.get("region")
         if user_text is None or not isinstance(value, str):
@@ -449,7 +473,9 @@ def _build_specs(db: Database, docs: DocsIndex) -> list[dict]:
     day = {"type": "string", "description": f"Required. {iso}"}
     region = {
         "type": ["string", "null"],
-        "enum": list(db.regions),  # nullable enum written the way OpenAI's strict-schema guide shows it
+        # null has to be listed among the enum values. Without it the API's constrained output cannot
+        # produce null at all, and every model was forced to pick a region (seen in the live run).
+        "enum": [*db.regions, None],
         "description": "Optional filter. Use null (all regions) unless the user's own words name a region. "
                        "Do not infer a region from an asset and do not pick one by default.",
     }
@@ -508,9 +534,19 @@ def _build_specs(db: Database, docs: DocsIndex) -> list[dict]:
 
 
 # --- direct rendering of list results --------------------------------------------------
-def can_render_directly(results: list[dict]) -> bool:
-    """True when every result is a plain ranking or list that needs no interpretation."""
-    return bool(results) and all(r.get("tool") in LIST_TOOLS and "error" not in r for r in results)
+_NEEDS_A_MODEL = re.compile(r"\b(why|how|explain\w*|compar\w*|summar\w*|caus\w*|reason\w*|trend\w*|should)\b", re.I)
+
+
+def can_render_directly(results: list[dict], user_text: str = "", names_asset: bool = False) -> bool:
+    """True when one ranking or list is, as it stands, what the user asked for.
+
+    Everything else goes back to the model: several operations, a question about one named
+    asset, or a question that asks for a reason, a count, a comparison or a summary. Seen live:
+    "What was A110's idle time on two dates?" came back as two full rankings.
+    """
+    if len(results) != 1 or results[0].get("tool") not in LIST_TOOLS or "error" in results[0]:
+        return False
+    return not names_asset and not _NEEDS_A_MODEL.search(user_text)
 
 
 def render_rows(results: list[dict]) -> tuple[str, list[dict]]:

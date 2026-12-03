@@ -74,7 +74,7 @@ class Aura:
         graph.add_edge(START, "begin_turn")
         graph.add_edge("begin_turn", "retrieve")
         graph.add_edge("retrieve", "route")
-        graph.add_conditional_edges("route", lambda s: "finish" if s.get("error") else "draft", ["finish", "draft"])
+        graph.add_conditional_edges("route", lambda s: "finish" if s.get("error") or s.get("answer") else "draft", ["finish", "draft"])
         graph.add_conditional_edges("draft", self._after_draft, ["finish", "run_tools"])
         graph.add_conditional_edges("run_tools", self._after_tools, ["render", "explain"])
         graph.add_edge("render", "finish")
@@ -96,7 +96,7 @@ class Aura:
         }
         try:
             if not (api_key or "").strip():
-                raise AuraError("missing_api_key", "Enter an OpenAI API key in the field at the top of the page, then retry.", "request", 401)
+                raise AuraError("missing_api_key", "Enter an OpenAI API key in the API Key field at the bottom of the page, then retry.", "request", 401)
             if forced_model and forced_model not in config.MODEL_IDS:
                 raise AuraError("invalid_model", f"'{forced_model}' is not one of the four configured models.", "request", 400)
             if reply is not None:
@@ -154,7 +154,10 @@ class Aura:
         except AuraError as error:
             return {"error": error.as_dict()}
         usage = decision.pop("usage")
-        return {"route": decision, "usage": state["usage"] + [usage]}
+        update = {"route": decision, "usage": state["usage"] + [usage]}
+        if decision.get("refused"):  # no model was chosen, so none is called
+            update["answer"] = {"kind": "declined", "text": prompts.ROUTER_DECLINED, "citations": []}
+        return update
 
     def _asked(self, state: TurnState) -> int:
         return len(state["clarifications"])
@@ -186,9 +189,14 @@ class Aura:
     def _after_draft(state: TurnState) -> str:
         return "run_tools" if state.get("pending_calls") and not state.get("error") else "finish"
 
+    @staticmethod
+    def _user_text(state: TurnState) -> str:
+        """Everything the user typed in this conversation: the question and any replies."""
+        return " ".join([state["question"], *(c["reply"] for c in state["clarifications"] if c.get("reply"))])
+
     def _run_tools(self, state: TurnState) -> dict:
         seen = {(e["source"], e["heading"]) for e in state["excerpts"]}
-        user_text = " ".join([state["question"], *(c["reply"] for c in state["clarifications"] if c.get("reply"))])
+        user_text = self._user_text(state)
         operations, searched = [], False
         for index, call in enumerate(state["pending_calls"]):
             if index >= MAX_OPERATIONS_PER_TURN:
@@ -205,9 +213,10 @@ class Aura:
             operations.append({"call_id": call["call_id"], "name": call["name"], "arguments": arguments, "result": result})
         return {"operations": operations}
 
-    @staticmethod
-    def _after_tools(state: TurnState) -> str:
-        return "render" if can_render_directly([op["result"] for op in state["operations"]]) else "explain"
+    def _after_tools(self, state: TurnState) -> str:
+        user_text = self._user_text(state)
+        direct = can_render_directly([op["result"] for op in state["operations"]], user_text, self.toolbox.names_asset(user_text))
+        return "render" if direct else "explain"
 
     def _render(self, state: TurnState) -> dict:
         results = [op["result"] for op in state["operations"]]
@@ -221,11 +230,19 @@ class Aura:
              "output": json.dumps(op["result"], ensure_ascii=False, separators=(",", ":"))}
             for op in state["operations"]
         ]
-        input_items = [*state["first_input"], *state["model_items"], *outputs,
+        # One documentation search per turn beyond the first: the model's own, or else Aura's
+        # for the codes and alert types that the rows turned out to contain.
+        related: list[dict] = []
+        if not any(op["name"] == "search_docs" for op in state["operations"]):
+            seen = {(e["source"], e["heading"]) for e in state["excerpts"]}
+            related = self.toolbox.related_sections([op["result"] for op in state["operations"]], seen)
+            related = [{**item, "rank": len(state["excerpts"]) + n} for n, item in enumerate(related, start=1)]
+        extra = [{"role": "user", "content": prompts.related_block(related)}] if related else []
+        input_items = [*state["first_input"], *state["model_items"], *outputs, *extra,
                        {"role": "developer", "content": prompts.FINAL_CALL_NOTE}]
         try:
             turn = self._call_model(state, runtime, input_items, allow_tools=False)
-            return {"usage": state["usage"] + [turn["usage"]],
+            return {"usage": state["usage"] + [turn["usage"]], "excerpts": state["excerpts"] + related,
                     "answer": parse_reply(turn, self._asked(state) < config.MAX_CLARIFICATIONS)}
         except AuraError as error:
             return {"error": error.as_dict()}

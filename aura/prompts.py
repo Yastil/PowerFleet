@@ -27,12 +27,24 @@ def evidence_block(question: str, clarifications: list[dict], reference_date: st
     lines.append(f"DOCUMENTATION EXCERPTS (local BM25 search, best match first, {len(excerpts)} found)")
     if not excerpts:
         lines.append("(no documentation section matched this question)")
+    lines += _excerpt_lines(excerpts)
+    lines += ["", "STRUCTURED DATA METADATA", metadata, OPERATIONS_SUMMARY]
+    return "\n".join(lines)
+
+
+def _excerpt_lines(excerpts: list[dict]) -> list[str]:
+    lines = []
     for item in excerpts:
         note = f" | {item['doc_note']}" if item["doc_note"] else ""
         lines.append(f"[{item['rank']}] file: {item['source']} | heading: {item['heading']} | status: {item['status']}{note} | bm25: {item['score']}")
         lines.append(item["excerpt"])
-    lines += ["", "STRUCTURED DATA METADATA", metadata, OPERATIONS_SUMMARY]
-    return "\n".join(lines)
+    return lines
+
+
+def related_block(excerpts: list[dict]) -> str:
+    """Sections Aura looked up for the error codes and alert types found in the operation results."""
+    return "\n".join(["MORE DOCUMENTATION EXCERPTS (looked up by Aura for the error codes and alert types in the "
+                      "operation results above)", *_excerpt_lines(excerpts)])
 
 
 def instructions(reference_date: str, clarifications_asked: int) -> str:
@@ -49,9 +61,9 @@ Use only the evidence in this conversation: the documentation excerpts, the stru
 
 How to work
 1. Decide what the evidence you already hold supports.
-2. If you need more, call operations. You get one round of operations per turn, so request every independent operation you need together, in one response. Supply arguments exactly as each schema defines them: ISO dates, inclusive ranges, and null for every optional filter the user did not ask for. Never narrow a query to a region or asset the user did not name.
+2. If you need more, call operations. You get one round of operations per turn, so request every independent operation you need together, in one response. Several calls to the same operation in one response are expected: when an operation takes a single date and the question covers two dates, make two calls, one per date. Supply arguments exactly as each schema defines them: ISO dates, inclusive ranges, and null for every optional filter the user did not ask for. Never narrow a query to a region or asset the user did not name.
 3. After that round you must answer. If the evidence is still incomplete, give the part it supports and say precisely what is missing.
-When top_idle_assets or zero_trip_assets are the only operations you call, Aura shows their rows to the user as a list and does not call you again. If the user also needs those rows explained, request another operation (for example search_docs) in the same response so the results return to you.
+Results normally return to you for the answer. The one exception: if the user asks for a plain ranking or list and a top_idle_assets or zero_trip_assets call is your only operation, Aura shows its rows to the user as the answer and does not call you again.
 
 Dates and coverage
 - "Today" is {reference_date} (UTC). Resolve relative dates such as "yesterday" from it and state the resolved date.
@@ -60,7 +72,7 @@ Dates and coverage
 
 Answers
 - Technical guidance: cite the filename and heading. Use current sources for current behaviour. Use an excerpt marked superseded only when the user explicitly asks about historical or legacy behaviour, and say that it is superseded.
-- Data answers: cite the CSV files and show the dates, values, counts or ranked rows that support the answer. Check any number the user asserts (such as "three alerts") against the returned rows and correct it if they disagree.
+- Data answers: cite the CSV files and show the dates, values, counts or ranked rows that support the answer. When you state a count, list each record you counted with its time and value. Check any number the user asserts (such as "three alerts") against the returned rows and correct it if they disagree.
 - Battery alerts: report what was observed (alert times, readings, daily minimum voltage) separately from possible physical causes. The documentation lists causes as possibilities; the data cannot confirm one.
 - Refrigeration: keep alert readings apart from daily averages, and state that neither shows how long a temperature stayed out of range, so product impact cannot be concluded.
 - Never present a hypothesis as a finding. If the documentation does not cover something or the data is not there, say so instead of guessing.
@@ -75,12 +87,19 @@ Output
 Reply with JSON that matches the schema.
 - kind: "answer" for a grounded answer; "clarification" for one clarifying question; "limitation" when the evidence cannot support an answer.
 - text: what the user reads. Be concise. Plain text with light Markdown only: short paragraphs, "-" bullets, numbered steps, **bold**. No tables and no headings.
-- citations: every documentation section and CSV file you relied on. source is the exact filename; section is the heading for a document and null for a CSV."""
+- citations: every documentation section and CSV file you relied on. source is the exact filename; section is the heading for a document and null for a CSV. The page shows this list under the answer, so do not append a list of sources to text and do not use bracketed reference markers such as [1]."""
 
+
+ROUTER_DECLINED = (
+    "Aura did not answer this request, because the model router declined it. Aura answers questions about the "
+    "supplied support documentation and fleet data. It cannot run SQL or other commands, change data, or show "
+    "credentials. If this was a question about a device, an error code or the fleet data, rephrase it and try again."
+)
 
 FINAL_CALL_NOTE = (
     "The operation results are above. No further operations are available in this turn. Answer now from the "
-    "evidence you hold; where it is incomplete, give the supported part and state what is missing."
+    "evidence you hold; where it is incomplete, give the supported part and state what is missing. Show the "
+    "values behind the answer: when you state a count, list each record you counted with its time and reading."
 )
 
 

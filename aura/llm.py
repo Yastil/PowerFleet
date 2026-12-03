@@ -61,6 +61,10 @@ class OpenAIGateway:
             (a for a in decision.answers or [] if getattr(a, "name", None) == config.ROUTER_QUESTION_NAME),
             decision.answers[0] if decision.answers else None,
         )
+        if answer is not None and answer.type == "refusal":
+            # The router declined the request itself. That is an outcome to show, not a fault to retry.
+            return {"selected_model": None, "refused": True, "confidence": None, "probabilities": [],
+                    "usage": _usage("decisions", config.ROUTER_MODEL, decision.usage, started)}
         if answer is None or answer.type != "choice":
             raise AuraError(
                 "router_no_choice",
@@ -128,7 +132,7 @@ class OpenAIGateway:
         code = getattr(error, "code", None)
         if isinstance(error, openai.AuthenticationError):
             return AuraError("invalid_api_key",
-                             "OpenAI rejected the API key. Correct the key in the field at the top of the page, then retry.",
+                             "OpenAI rejected the API key. Correct the key in the API Key field at the bottom of the page, then retry.",
                              stage, 401)
         if isinstance(error, (openai.PermissionDeniedError, openai.NotFoundError)):
             if stage == "routing":
@@ -192,7 +196,7 @@ def estimate_cost(record: dict) -> float | None:
 def parse_reply(turn: dict, allow_clarification: bool) -> dict:
     """Turn the model's final message into {kind, text, citations}."""
     if turn.get("refusal"):
-        return {"kind": "limitation", "text": f"The model declined to answer this request: {turn['refusal']}", "citations": []}
+        return {"kind": "declined", "text": f"The model declined to answer this request: {turn['refusal']}", "citations": []}
     text = (turn.get("text") or "").strip()
     try:
         data = json.loads(text)

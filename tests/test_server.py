@@ -16,7 +16,7 @@ def client(openai_mock):
 
 def test_page_has_the_required_controls(client):
     page = client.get("/").text
-    assert 'id="api-key" type="password"' in page and "OpenAI API key" in page
+    assert 'id="api-key" type="password"' in page and "API Key" in page
     assert ">Sample Questions<" in page and '"Thinking..."' in page
     assert "prefers-reduced-motion" in page
     assert "localStorage" not in page and "sessionStorage" not in page and "document.cookie" not in page

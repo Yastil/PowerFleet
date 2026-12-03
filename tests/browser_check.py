@@ -61,30 +61,27 @@ def main() -> None:
             result, question, key = page.locator("#result"), page.locator("#question"), page.locator("#api-key")
 
             # 1. Initial layout
-            expect(page.get_by_label("OpenAI API key")).to_have_attribute("type", "password")
+            expect(page.get_by_label("API Key")).to_have_attribute("type", "password")
             expect(page.locator("h1.wordmark")).to_have_text("Aura")
             expect(result).to_be_hidden()
-            assert key.bounding_box()["y"] < page.locator("h1.wordmark").bounding_box()["y"] < question.bounding_box()["y"]
+            assert page.locator("h1.wordmark").bounding_box()["y"] < question.bounding_box()["y"] < key.bounding_box()["y"]
+            assert page.locator("button[type=submit]").count() == 0             # Enter submits; there is no search button
             shot(page, "1-initial")
             assert page.evaluate("getComputedStyle(document.querySelector('h1.wordmark')).color") == "rgb(40, 96, 79)"
-            passed("key field (masked, labelled) above the wordmark, search box, result hidden")
+            passed("wordmark, search box, result hidden, key field (masked, labelled) at the foot of the page")
 
-            # 1b. Pasting into the key field: keyboard paste, the Paste button, and Show/Hide
+            # 1b. Pasting into the key field, and Show/Hide
             copied = f"- [ ] {KEY}\n"                               # a key copied with a list marker and a line break
             page.evaluate("text => navigator.clipboard.writeText(text)", copied)
             key.click()
             page.keyboard.press("ControlOrMeta+V")
             expect(key).to_have_value(KEY)
-            key.fill("")
-            page.get_by_role("button", name="Paste").click()
-            expect(key).to_have_value(KEY)
-            expect(page.locator("#key-help")).to_contain_text(f"Key entered ({len(KEY)} characters)")
             page.get_by_role("button", name="Show").click()
             expect(key).to_have_attribute("type", "text")
             page.get_by_role("button", name="Hide").click()
             expect(key).to_have_attribute("type", "password")
             key.fill("")
-            passed("key field accepts Cmd/Ctrl+V and the Paste button, keeps only the key, and can be shown or hidden")
+            passed("key field accepts Cmd/Ctrl+V, keeps only the key, and can be shown or hidden")
 
             # 2. Sample questions: keyboard-accessible list, seed order, click fills and submits
             key.fill(KEY)
@@ -115,7 +112,6 @@ def main() -> None:
             assert page.evaluate("getComputedStyle(document.getElementById('result')).animationName") == "sweep"
             assert "conic-gradient" in page.evaluate("getComputedStyle(document.getElementById('result')).backgroundImage")
             expect(question).to_be_disabled()
-            expect(page.locator("#go")).to_be_disabled()
             page.evaluate("document.getElementById('search').requestSubmit()")   # a second submit while busy
             shot(page, "3-thinking")
             expect(result).not_to_have_class("loading", timeout=15000)
