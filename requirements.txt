@@ -1,0 +1,5 @@
+# Pinned to the versions the tests and the live evaluation were run with.
+fastapi==0.165.1
+uvicorn==0.55.0
+langgraph==1.2.25
+openai==3.63.0
